@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Minimal PIC16F690 simulator for testing i2c_oled: decodes bit-banged I2C on RC0/RC1,
-models an SH1106 or SSD1306, and OCRs the display RAM using font.inc / font_hexchars.inc.
+models an SH1106 or SSD1306, and OCRs the display RAM using font.inc.
 usage: picsim.py HEX SRCDIR sh1106|ssd1306_64|ssd1306_32
 
 Prints the screen contents as text. Exits 1 if the program does not reach a `goto $`
 halt, leaves an I2C transfer without a stop condition, writes PORTC (a bank mistake:
-the I2C routines must only touch TRISC), or sends something the display model rejects.
+the I2C routines must only touch TRISC), sends something the display model rejects,
+or a routine called in bank 0 returns in another bank (the project's bank convention).
 Only the instructions, registers and display commands this project uses are modelled.
 On the 16F690, PORTx (05-07h) is mirrored at 105-107h and TRISx (85-87h) at 185-187h."""
 import re, sys
@@ -38,7 +39,6 @@ def load(fn, first):
         if m: vals.append(tuple(int(x, 16) for x in m.group(1).split(',')))
     for i, g in enumerate(vals): glyphs.setdefault(g, first(i))
 load("font.inc", lambda i: chr(0x20 + i))
-load("font_hexchars.inc", lambda i: "0123456789ABCDEF"[i])
 
 # ---- registers
 STATUS, PCL, FSR, PCLATH, INTCON = 3, 2, 4, 0xA, 0xB
@@ -99,8 +99,10 @@ while steps < 5_000_000:
     top = op >> 12
     if top == 0:
         sub = (op >> 8) & 0xF
-        if op == 0x0008: npc = stack.pop()
-        elif op == 0x0009: npc = stack.pop()
+        if op in (0x0008, 0x0009):                                         # return, retfie
+            npc, callbank = stack.pop()
+            if callbank == 0 and (ram[STATUS] >> 5) & 3:
+                problems.append(f"routine returned in bank {(ram[STATUS] >> 5) & 3} at pc={pc:#05x}")
         elif sub == 0 and op & 0x80: wr(addr(f), W)                      # movwf
         elif sub == 0: pass                                               # nop
         elif sub == 1:
@@ -135,14 +137,14 @@ while steps < 5_000_000:
         elif bop == 3 and rd(a) & (1 << b): npc += 1
     elif top == 2:
         t = (op & 0x7FF) | ((ram[PCLATH] & 0x18) << 8)
-        if op & 0x800 == 0: stack.append(npc)
+        if op & 0x800 == 0: stack.append((npc, (ram[STATUS] >> 5) & 3))
         else:
             if t == pc: halted = True; break                              # goto $
         npc = t
     else:
         l = (op >> 8) & 0xF
         if l < 4: W = k
-        elif l < 8: W = k; npc = stack.pop()
+        elif l < 8: W = k; npc = stack.pop()[0]
         elif l == 8: W |= k; setz(W)
         elif l == 9: W &= k; setz(W)
         elif l == 10: W ^= k; setz(W)
