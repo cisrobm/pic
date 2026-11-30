@@ -14,6 +14,13 @@ fromeeadr macro param
 	movwf	param
 	endm
 	
+; increment the 16 bit flash read address EEADRH:EEADR (must be in bank 2)
+inceeadr macro
+	incf	EEADR,f
+	btfsc	STATUS,Z	; low byte wrapped to 0?
+	incf	EEADRH,f	; then carry into the high byte
+	endm
+
 ; increment a 16 bit value
 incf16 macro param
 	incf	param,f

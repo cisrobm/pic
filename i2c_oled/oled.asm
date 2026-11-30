@@ -35,15 +35,24 @@ sdapin		equ RC1
 	if (SSD1306_OLED_64 && SSD1306_OLED_32 || SSD1306_OLED_64 && SH1106_OLED_64 || SSD1306_OLED_32 && SH1106_OLED_64)
 		error "Only one OLED Type can be defined"
 	endif
+	if !(SSD1306_OLED_64 || SSD1306_OLED_32 || SH1106_OLED_64)
+		error "Select an OLED Type"
+	endif
 
 	if SSD1306_OLED_64
 SSD1306_LINES = 7	; 3 for 128x32, 7 for 128x64
 SSD1306_FILL_LOOPS = 4
+OLED_PAGES = 8		; text lines (8 pixel pages)
 	endif
 
 	if SSD1306_OLED_32
 SSD1306_LINES = 3
 SSD1306_FILL_LOOPS = 2
+OLED_PAGES = 4
+	endif
+
+	if SH1106_OLED_64
+OLED_PAGES = 8
 	endif
 
 ; variables
@@ -53,7 +62,7 @@ SSD1306_FILL_LOOPS = 2
 	tmpvar3
 	tmpvar5
 	endc
-    
+
 	cblock  0x70
 	loopctr                         ; i2c_write()
 	tmpvar4                         ; i2c_write()
@@ -68,7 +77,7 @@ SSD1306_FILL_LOOPS = 2
 	line			; these keep track of the current
 	col				; line and column
 	endc
-	
+
 	#include "helper_macros.asm"
 
 ; print a single char to the OLED
@@ -77,7 +86,7 @@ putchar macro param
 	call	PutC
 	endm
 
-; output a string to the OLED	
+; output a string to the OLED
 putstring macro param
 	movlw	high param
 	movwf	addrptra+1
@@ -103,12 +112,12 @@ Setup
 	clrf    ANSELH
 	bcf     STATUS,RP1
 	bsf     STATUS,RP0		; bank 1
-	
+
 	movlw   b'01110000'     ; setup INTOSC for 8MHz
 	movwf   OSCCON
 	btfss   OSCCON,HTS      ; osc stable? yes, skip, else
 	goto    $-1             ; test again
-	
+
 	clrf    TRISC           ; RC5..RC0 all outputs
 	clrf    TRISB           ; RB7..RB4 all outputs
 	clrf    TRISA           ; all outputs, except RA3
@@ -116,7 +125,7 @@ Setup
 	clrf    PORTC
 	clrf    PORTB
 	bsf		PORTB,RB7		; turn off LED
-	
+
 	;  setup I2C pins, scl = RC0, sda = RC1
 	bsf     STATUS,RP0
 	bsf     i2c_tris,sclpin ; make scl pin input
@@ -125,8 +134,10 @@ Setup
 
 	#include "i2c.asm"
 
+; start a command / data transfer; selects bank 1, which the i2c routines need
 OLEDCmd
-	bsf		STATUS,RP0
+	bcf		STATUS,RP1
+	bsf		STATUS,RP0		; bank 1
 	call	i2c_start
 	movlw	0x78
 	call	i2c_write
@@ -134,15 +145,21 @@ OLEDCmd
 	goto	i2c_write
 
 OLEDData
+	bcf		STATUS,RP1
+	bsf		STATUS,RP0		; bank 1
 	call	i2c_start
 	movlw	0x78
 	call	i2c_write
 	movlw	0x40		; data
 	goto	i2c_write
 
+; OLEDInit (init + clear), OLEDClear and OLEDGoto (move to col, line)
+; are the entry points for the selected display type
+
 	if (SSD1306_OLED_64 || SSD1306_OLED_32)
 ; change address to write next character
 ; at col, line
+OLEDGoto
 SSD1306Goto
 	call	OLEDCmd
 	i2c(0x21)		; set column command
@@ -158,14 +175,11 @@ SSD1306Goto
 	goto	i2c_stop
 
 ; for 128x32 and 128x64 SSD1306 OLEDs
+OLEDInit
 SSD1306Init
 	call OLEDCmd
 	i2c(0xAE)
-	if SSD1306_OLED_64
-	i2c(0xD4)	; D5 for 128x32, D4 for 64
-	else
-	i2c(0xD5)
-	endif
+	i2c(0xD5)	; display clock divide ratio / oscillator frequency
 	i2c(0xF0)
 	i2c(0xA8)
 	if SSD1306_OLED_64
@@ -197,9 +211,11 @@ SSD1306Init
 	i2c(0x20)
 	i2c(0x00)
 	i2c(0xAF)
-	goto i2c_stop
+	call	i2c_stop
+	; fall through: clear the display
 
 ; clear the display
+OLEDClear
 SSD1306Clear
 	clrf	line
 	clrf	col
@@ -218,7 +234,9 @@ _SSD1306Clear1
 
 	endif
 
+	if SH1106_OLED_64
 ; for SH1106
+OLEDInit
 SH1106Init
 	call	SH1106Clear
 	call	OLEDCmd
@@ -232,17 +250,27 @@ SH1106Init
 	i2c(0x00)			; 0x00 (dimmest) - 0xff (brightest)
 	goto	i2c_stop
 
+; the SH1106 has 132 columns, the visible 128 start at column 2
+; affected variables: globalvar3
+OLEDGoto
 SH1106Goto
 	call	OLEDCmd
-	movlw	0xb0		; select page (i.e. line)
-	iorwf	line,w
+	movf	line,w
+	andlw	0x07
+	iorlw	0xb0		; select page (i.e. line)
 	call	i2c_write
-	movlw	0x02		; column low nibble
-	iorwf	col,w
+	movf	col,w
+	addlw	2			; visible column -> RAM column
+	movwf	globalvar3
+	andlw	0x0f		; column low nibble: 0x00..0x0f
 	call	i2c_write
-	i2c(0x10)			; column high nibble
+	swapf	globalvar3,w
+	andlw	0x0f
+	iorlw	0x10		; column high nibble: 0x10..0x1f
+	call	i2c_write
 	goto	i2c_stop
 
+OLEDClear
 SH1106Clear
 	clrf	globalvar1
 _SH1106Clear1
@@ -270,25 +298,32 @@ _SH1106Clear2
 	clrf	col
 	return
 
+	endif
+
 ; main loop
 Main
-	call	SH1106Init
-	clrf	globalvar4
-	bsf		globalvar4,3	; globalvar4 = 8
+	call	OLEDInit
+	movlw	OLED_PAGES		; one line of text per page
+	movwf	globalvar4
 _MMain
 	putstring	HelloString
+	decfsz	globalvar4,f
+	goto	_MMain1
+	goto	_Main			; last line done
+_MMain1
 	clrf	col
 	incf	line,f
-	call	SH1106Goto
-	decfsz	globalvar4,f
+	call	OLEDGoto
 	goto	_MMain
 
 _Main
 	goto    _Main               ; infinite loop
 
 ; write a two-digit hex number to the screen at col,line
-; affected variables: globalvar1
+; affected variables: see PrintDigit, tmpvar3
 PrintByte
+	bcf		STATUS,RP0
+	bcf		STATUS,RP1		; bank 0 (tmpvar3)
 	movwf	tmpvar3
 	swapf	tmpvar3,w
 	andlw	0x0f
@@ -309,40 +344,50 @@ PrintSpace
 	i2c(0)
 	i2c(0)
 	i2c(0)
-	movf	globalvar1,w
-	goto	i2c_stop
-
-
-; write a single hex digit to the screen
-; affected variables: loopctr, tmpvar1, tmpvar2
-PrintDigit
-	movwf	tmpvar2
-	movwf	loopctr
-	bcf		STATUS,RP0
-	bsf		STATUS,RP1	; bank 2
-	movlw	high hexchars
-	movwf	EEADRH
-	movlw	low hexchars
-	movwf	EEADR
+	call	i2c_stop
 	movlw	6
-; increment address
-_PrintDigit2
-	addwf	EEADR,f
-	decfsz	loopctr,f
-	goto	_PrintDigit2
+	addwf	col,f
+	movf	globalvar1,w
+	return
+
+
+; write a single hex digit (0..15 in w) to the screen
+; affected variables: loopctr, tmpvar1, tmpvar2, addrptra, addrptrb
+PrintDigit
+	bcf		STATUS,RP0
+	bcf		STATUS,RP1		; bank 0 (tmpvar1, tmpvar2)
+	movwf	tmpvar2
+	clrf	addrptra+1
+	movwf	addrptra		; digit
+	call	Times6			; * 6 bytes per glyph
+	movlw	high hexchars
+	movwf	addrptrb+1
+	movlw	low hexchars
+	movwf	addrptrb
+	call	AddAddress		; addrptra = address of the glyph
+	bsf		STATUS,RP1		; bank 2
+	toeeadr	addrptra
 	bcf		STATUS,RP1		; bank 0
 ; write actual data
 	call	OLEDData
+	bcf		STATUS,RP0		; bank 0
 	movlw	6				; loop 6 times
 	movwf	tmpvar1
 NumLoop
 	call	FlashRead
+	bsf		STATUS,RP0		; bank 1
 	call	i2c_write
+	bcf		STATUS,RP0
 	bsf		STATUS,RP1		; bank 2
-	incf	EEADR,f			; next byte
+	inceeadr				; next byte
 	bcf		STATUS,RP1		; bank 0
 	decfsz	tmpvar1,f
 	goto	NumLoop
+	bsf		STATUS,RP0
+	call	i2c_stop
+	bcf		STATUS,RP0		; bank 0
+	movlw	6
+	addwf	col,f
 	movf	tmpvar2,w
 	return
 
@@ -398,18 +443,21 @@ _PutC1
 	call	i2c_write
 	bcf		STATUS,RP0
 	bsf		STATUS,RP1		; bank 2
-	incf	EEADR,f			; next byte
+	inceeadr				; next byte (glyphs may cross a 256 word page)
 	bcf		STATUS,RP1		; bank 0
 	decfsz	tmpvar1,f
 	goto	_PutC1
+	bsf		STATUS,RP0
+	call	i2c_stop
+	bcf		STATUS,RP0		; bank 0
 	movlw	6
 	addwf	col,f
 	return
-	
+
 	#include "helper_routines.asm"
 
 	org 0xd00
-	
+
 HelloString
 	de		d'13',"Hello, World!"
 
